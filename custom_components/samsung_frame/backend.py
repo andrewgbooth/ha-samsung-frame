@@ -365,15 +365,23 @@ class HABackend:
         # Local PowerState lets us see "on" without waiting for the cloud.
         power = st_on or bool(await self._local_power())
         source = None
+        volume: Optional[float] = None
+        muted: Optional[bool] = None
         if st_on and state is not None:
             raw = state.attributes.get("source")
             source = str(raw).lower() if raw else None
+            level = state.attributes.get("volume_level")
+            volume = float(level) if isinstance(level, (int, float)) else None
+            flag = state.attributes.get("is_volume_muted")
+            muted = flag if isinstance(flag, bool) else None
         art: Optional[bool] = False
         if power:
             art = self._art
             if art is None:
                 self._art_kick.set()  # (re)connect now that the TV is awake
-        return Snapshot(power=power, art=art, source=source)
+        return Snapshot(
+            power=power, art=art, source=source, volume=volume, muted=muted
+        )
 
     async def power_on(self) -> None:
         """Wake locally first (WoL, then power key), SmartThings last.

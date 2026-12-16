@@ -26,6 +26,9 @@ KIND_TV = "tv"
 KIND_ART = "art"
 
 KEY_POWER = "KEY_POWER"
+KEY_VOLUP = "KEY_VOLUP"
+KEY_VOLDOWN = "KEY_VOLDOWN"
+KEY_MUTE = "KEY_MUTE"
 
 
 @dataclass(frozen=True)
@@ -43,11 +46,15 @@ class Snapshot:
 
     art is None when Art mode could not be determined.
     source is the raw backend source id (lower case) or None.
+    volume (0..1) and muted come from the cloud entity, so they lag the TV by
+    ~15 s; None when unknown.
     """
 
     power: bool
     art: Optional[bool]
     source: Optional[str]
+    volume: Optional[float] = None
+    muted: Optional[bool] = None
 
 
 class Backend(Protocol):
@@ -130,6 +137,14 @@ class FrameController:
     def source(self) -> Optional[str]:
         """The verified source, or the requested one while switching."""
         return self._optimistic or self._source
+
+    @property
+    def volume_level(self) -> Optional[float]:
+        return self._snap.volume if self._snap.power else None
+
+    @property
+    def is_volume_muted(self) -> Optional[bool]:
+        return self._snap.muted if self._snap.power else None
 
     @property
     def source_unconfirmed(self) -> bool:
@@ -266,6 +281,37 @@ class FrameController:
             raise
         await self._resync()
         self._notify()
+
+    async def async_volume_up(self) -> bool:
+        return await self._volume_key(KEY_VOLUP)
+
+    async def async_volume_down(self) -> bool:
+        return await self._volume_key(KEY_VOLDOWN)
+
+    async def async_mute_volume(self, mute: bool) -> bool:
+        """KEY_MUTE toggles, so only press it when the state would change."""
+        if self.is_volume_muted is mute:
+            return True
+        return await self._volume_key(KEY_MUTE)
+
+    async def _volume_key(self, key: str) -> bool:
+        """Send a volume key locally, only while the TV is on an input.
+
+        Local keys avoid the cloud's lag; doing nothing when off or in Art
+        mode means a volume press can never wake the TV.
+        """
+        if self.transitioning:
+            return False
+        snap = await self._backend.snapshot()
+        if not snap.power or snap.art:
+            _LOGGER.debug("Ignoring %s: TV is off or in Art mode", key)
+            return False
+        try:
+            await self._backend.send_key(key)
+        except Exception:  # noqa: BLE001
+            _LOGGER.warning("Sending %s failed", key, exc_info=True)
+            return False
+        return True
 
     # ----- internals -------------------------------------------------
 

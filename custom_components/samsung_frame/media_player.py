@@ -58,6 +58,8 @@ class FrameMediaPlayer(CoordinatorEntity, MediaPlayerEntity, RestoreEntity):
         MediaPlayerEntityFeature.TURN_ON
         | MediaPlayerEntityFeature.TURN_OFF
         | MediaPlayerEntityFeature.SELECT_SOURCE
+        | MediaPlayerEntityFeature.VOLUME_STEP
+        | MediaPlayerEntityFeature.VOLUME_MUTE
     )
 
     def __init__(
@@ -93,6 +95,14 @@ class FrameMediaPlayer(CoordinatorEntity, MediaPlayerEntity, RestoreEntity):
         return self._ctl.source
 
     @property
+    def volume_level(self) -> Optional[float]:
+        return self._ctl.volume_level
+
+    @property
+    def is_volume_muted(self) -> Optional[bool]:
+        return self._ctl.is_volume_muted
+
+    @property
     def source_list(self) -> list[str]:
         return self._ctl.source_list
 
@@ -117,3 +127,12 @@ class FrameMediaPlayer(CoordinatorEntity, MediaPlayerEntity, RestoreEntity):
     async def async_turn_off(self) -> None:
         await self._ctl.async_turn_off()
         await self._finish()
+
+    async def async_volume_up(self) -> None:
+        await self._ctl.async_volume_up()
+
+    async def async_volume_down(self) -> None:
+        await self._ctl.async_volume_down()
+
+    async def async_mute_volume(self, mute: bool) -> None:
+        await self._ctl.async_mute_volume(mute)

@@ -37,13 +37,14 @@ class FakeTV:
 
     def __init__(self, clock, power=True, art=False, source="hdmi3",
                  boot_art=False, cec_revert=False, art_known=True,
-                 ignore_keys=0, art_report_delay=0.0):
+                 ignore_keys=0, art_report_delay=0.0, volume=0.2, muted=False):
         self.clock = clock
         self.power, self.art, self.source = power, art, source
         self.boot_art, self.cec_revert, self.art_known = boot_art, cec_revert, art_known
         self.echo = None
         self.echo_until = 0.0
         self.keys = []
+        self.volume, self.muted = volume, muted
         self.art_report_delay, self.art_ready_at = art_report_delay, 0.0
         self.ignore_keys = ignore_keys  # power keys lost while the TV wakes
 
@@ -54,7 +55,9 @@ class FakeTV:
         art = (self.art if self.art_known else None) if self.power else False
         if self.power and self.clock.now < self.art_ready_at:
             art = None  # backend forgets the stale reading at power-on
-        return Snapshot(self.power, art, src if self.power else None)
+        return Snapshot(
+            self.power, art, src if self.power else None, self.volume, self.muted
+        )
 
     async def power_on(self):
         self.clock.log.append(("power_on",))
@@ -481,4 +484,47 @@ def test_turn_off_cancels_pending_switch():
         assert await ctl.async_turn_off()
         await ctl.async_wait_idle()
         assert not tv.power and not ctl.is_on and not ctl.source_unconfirmed
+    run(go())
+
+
+def test_volume_keys_sent_locally_while_on_an_input():
+    async def go():
+        tv, ctl = make(dict(source="hdmi1"))
+        assert await ctl.async_volume_up()
+        assert await ctl.async_volume_down()
+        assert tv.keys == ["KEY_VOLUP", "KEY_VOLDOWN"]
+    run(go())
+
+
+def test_volume_does_nothing_when_off_or_in_art_mode():
+    async def go():
+        tv, ctl = make(dict(power=False))
+        assert not await ctl.async_volume_up()
+        assert not await ctl.async_mute_volume(True)
+        assert tv.keys == [] and not tv.power
+        tv2, ctl2 = make(dict(art=True))
+        assert not await ctl2.async_volume_down()
+        assert tv2.keys == [] and tv2.art
+    run(go())
+
+
+def test_mute_only_pressed_when_state_would_change():
+    async def go():
+        tv, ctl = make(dict(muted=False))
+        await ctl.async_refresh()
+        assert await ctl.async_mute_volume(False)  # already unmuted
+        assert tv.keys == []
+        assert await ctl.async_mute_volume(True)
+        assert tv.keys == ["KEY_MUTE"]
+    run(go())
+
+
+def test_volume_state_reported_only_while_on():
+    async def go():
+        tv, ctl = make(dict(volume=0.35, muted=True))
+        await ctl.async_refresh()
+        assert ctl.volume_level == 0.35 and ctl.is_volume_muted is True
+        tv2, ctl2 = make(dict(power=False))
+        await ctl2.async_refresh()
+        assert ctl2.volume_level is None and ctl2.is_volume_muted is None
     run(go())
