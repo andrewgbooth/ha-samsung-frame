@@ -33,14 +33,16 @@ async def async_setup_entry(
         [
             FrameMediaPlayer(
                 entry,
-                _smartthings_device(hass, entry.data[CONF_SMARTTHINGS_ENTITY]),
+                _smartthings_device(hass, entry.data.get(CONF_SMARTTHINGS_ENTITY)),
             )
         ]
     )
 
 
-def _smartthings_device(hass: HomeAssistant, entity_id: str) -> str | None:
+def _smartthings_device(hass: HomeAssistant, entity_id: str | None) -> str | None:
     """The SmartThings device this TV is paired with, to link the two devices."""
+    if entity_id is None:
+        return None
     entity = er.async_get(hass).async_get(entity_id)
     if entity is None or entity.device_id is None:
         return None

@@ -12,7 +12,8 @@ CONF_HOST = "host"
 CONF_MAC = "mac"
 CONF_TOKEN = "token"
 CONF_NAME = "name"
-CONF_SMARTTHINGS_ENTITY = "smartthings_entity"
+CONF_SMARTTHINGS_ENTITY = "smartthings_entity"  # legacy entries only
+CONF_IP_TOKEN = "ip_token"
 
 CONF_HDMI1_NAME = "hdmi1_name"
 CONF_HDMI2_NAME = "hdmi2_name"
