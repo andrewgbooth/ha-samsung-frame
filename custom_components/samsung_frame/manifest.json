@@ -1,13 +1,13 @@
 {
   "domain": "samsung_frame",
   "name": "Samsung Frame",
+  "after_dependencies": [
+    "smartthings"
+  ],
   "codeowners": [
     "@andrewgbooth"
   ],
   "config_flow": true,
-  "after_dependencies": [
-    "smartthings"
-  ],
   "dependencies": [
     "ssdp",
     "zeroconf",
