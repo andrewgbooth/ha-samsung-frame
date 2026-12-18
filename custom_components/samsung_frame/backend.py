@@ -1,12 +1,14 @@
-"""Real backend: local WebSocket (keys, Art mode, WoL) + SmartThings entity.
+"""Real backend: local WebSocket + Samsung IP Control, SmartThings optional.
 
 Local, fast:   power state, Art mode (pushed by the TV), power key, Wake-on-LAN.
-Via the existing core SmartThings entity (no extra login, no new cloud code):
-               full power off, HDMI input selection, current HDMI input.
+IP Control (HTTPS, port 1516, paired once): full power off, HDMI input
+selection, current HDMI input, volume and mute state.
 
-The local Tizen API has no verified way to pick a specific HDMI input or to
-power fully off on this model (KEY_HDMI1-3 do nothing, KEY_POWER toggles Art
-mode), which is why SmartThings is still used for those two things.
+The websocket API cannot pick a specific HDMI input or power fully off on this
+model (KEY_HDMI1-3 do nothing, KEY_POWER toggles Art mode). IP Control does
+both. Entries created before IP Control existed keep working through their
+SmartThings entity until IP Control is paired; SmartThings is never needed
+for new entries.
 
 Connections: one persistent, token-authenticated remote channel (also used to
 send keys), and, only while that is up, one token-less art channel on which
@@ -31,6 +33,7 @@ from homeassistant.core import HomeAssistant
 
 from .const import PORT
 from .controller import Snapshot
+from .ipcontrol import IpControl, IpControlError, IpStates, aiohttp_transport
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -43,6 +46,9 @@ CLIENT_NAME = "HA Samsung Frame"
 BLOCK_SECONDS = 60       # pause key sending after an unanswered Allow prompt
 MAX_STRIKES = 2          # unanswered prompts in a row before asking to re-pair
 ST_MIN_GAP = 3.0         # never force a SmartThings refresh more often
+IP_STATES_FRESH = 1.0    # reuse an IP Control state read at most this old when refreshing
+IP_STATES_MAX_AGE = 4.0  # ...or this old for a plain poll
+ART_EXIT_TIMEOUT = 8.0   # wait for IP Control to confirm Art mode is off
 CALL_TIMEOUT = 20        # no single backend call may hang the controller
 ART_RECONNECT_MAX = 15   # seconds between art channel reconnect attempts
 ART_ASK_EVERY = 10       # seconds between status requests while Art mode is unknown
@@ -52,6 +58,14 @@ ART_PATH = "/api/v2/channels/com.samsung.art-app"
 
 def _name_param() -> str:
     return quote(base64.b64encode(CLIENT_NAME.encode()).decode(), safe="")
+
+
+async def async_pair_ip(hass: HomeAssistant, host: str) -> str:
+    """Pair IP Control: the TV shows an Allow prompt. It must be on, not in Art mode."""
+    from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+    client = IpControl(aiohttp_transport(async_get_clientsession(hass, verify_ssl=False), host))
+    return await client.pair()
 
 
 async def async_pair(host: str) -> str:
@@ -75,7 +89,8 @@ class HABackend:
         hass: HomeAssistant,
         host: str,
         token: str,
-        smartthings_entity: str,
+        smartthings_entity: Optional[str] = None,
+        ip_token: Optional[str] = None,
         mac: Optional[str] = None,
         on_token: Optional[Callable[[str], None]] = None,
         on_auth_failed: Optional[Callable[[], None]] = None,
@@ -85,6 +100,18 @@ class HABackend:
         self._host = host
         self._token = token
         self._st = smartthings_entity
+        self._ip: Optional[IpControl] = None
+        if ip_token:
+            from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+            self._ip = IpControl(
+                aiohttp_transport(
+                    async_get_clientsession(hass, verify_ssl=False), host
+                ),
+                ip_token,
+            )
+        self._ip_states: Optional[IpStates] = None
+        self._ip_states_at = 0.0
         self._mac = mac
         self._on_token = on_token
         self._on_auth_failed = on_auth_failed
@@ -261,6 +288,8 @@ class HABackend:
     # ----- SmartThings (core entity) ----------------------------------
 
     async def _st_call(self, service: str, data: Optional[dict] = None) -> None:
+        if self._st is None:
+            raise ConnectionError("No SmartThings entity and IP Control is not paired")
         await asyncio.wait_for(
             self._hass.services.async_call(
                 "media_player",
@@ -272,6 +301,8 @@ class HABackend:
         )
 
     async def _st_refresh(self) -> None:
+        if self._st is None:
+            return
         if time.monotonic() - self._last_st_refresh < ST_MIN_GAP:
             return
         self._last_st_refresh = time.monotonic()
@@ -352,6 +383,24 @@ class HABackend:
             await asyncio.sleep(0.5)
         return False
 
+    async def _read_ip_states(self, refresh: bool) -> Optional[IpStates]:
+        """getTVStates, reused briefly so polling stays cheap.
+
+        Stale while in Art mode or standby (it reports the last input), so the
+        caller only trusts the source when Art mode is off.
+        """
+        age = time.monotonic() - self._ip_states_at
+        if self._ip_states is not None and age < (
+            IP_STATES_FRESH if refresh else IP_STATES_MAX_AGE
+        ):
+            return self._ip_states
+        try:
+            self._ip_states = await self._ip.states()
+            self._ip_states_at = time.monotonic()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("IP Control state read failed: %s", err)
+        return self._ip_states
+
     # ----- Backend protocol -------------------------------------------
 
     async def snapshot(self, refresh: bool = False) -> Snapshot:
@@ -360,7 +409,7 @@ class HABackend:
                 await self._st_refresh()
             except Exception:  # noqa: BLE001
                 _LOGGER.debug("SmartThings refresh failed", exc_info=True)
-        state = self._hass.states.get(self._st)
+        state = self._hass.states.get(self._st) if self._st else None
         st_on = state is not None and state.state == "on"
         # Local PowerState lets us see "on" without waiting for the cloud.
         power = st_on or bool(await self._local_power())
@@ -374,6 +423,12 @@ class HABackend:
             volume = float(level) if isinstance(level, (int, float)) else None
             flag = state.attributes.get("is_volume_muted")
             muted = flag if isinstance(flag, bool) else None
+        if power and self._ip is not None:
+            ips = await self._read_ip_states(refresh)
+            if ips is not None:
+                if ips.input_source:
+                    source = ips.input_source.lower()
+                volume, muted = ips.volume, ips.muted
         art: Optional[bool] = False
         if power:
             art = self._art
@@ -394,6 +449,14 @@ class HABackend:
         self._set_art(None)
         if await self._local_power():
             return
+        if self._ip is not None:
+            try:
+                await self._ip.power_on()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("IP Control power on failed: %s", err)
+            else:
+                if await self._wait_local_on(8):
+                    return
         if self._mac:
             from wakeonlan import send_magic_packet
 
@@ -411,6 +474,14 @@ class HABackend:
         await self._st_call("turn_on")
 
     async def power_off(self) -> None:
+        if self._ip is not None:
+            try:
+                await self._ip.power_off()
+                return
+            except Exception as err:  # noqa: BLE001
+                if self._st is None:
+                    raise
+                _LOGGER.debug("IP Control power off failed (%s); using SmartThings", err)
         await self._st_call("turn_off")
 
     async def send_key(self, key: str) -> None:
@@ -453,4 +524,21 @@ class HABackend:
                 pass
 
     async def select_input(self, key: str) -> None:
+        if self._ip is not None and key.startswith("hdmi"):
+            await self._ip_select_input(key.upper())
+            return
+        if self._st is None:
+            raise ConnectionError(f"Cannot select {key}: not supported by IP Control")
         await self._st_call("select_source", {"source": key})
+
+    async def _ip_select_input(self, source: str) -> None:
+        """IP Control ignores input changes in Art mode: leave it first."""
+        if await self._ip.art_mode():
+            await self._ip.set_art_mode(False)
+            deadline = time.monotonic() + ART_EXIT_TIMEOUT
+            while await self._ip.art_mode():
+                if time.monotonic() >= deadline:
+                    raise IpControlError(0, "TV stayed in Art mode")
+                await asyncio.sleep(0.5)
+        await self._ip.select_input(source)
+        self._ip_states_at = 0.0  # next read must see the new input

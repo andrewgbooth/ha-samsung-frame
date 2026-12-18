@@ -15,6 +15,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from .backend import HABackend
 from .const import (
     CONF_HOST,
+    CONF_IP_TOKEN,
     CONF_MAC,
     CONF_SMARTTHINGS_ENTITY,
     CONF_TOKEN,
@@ -49,7 +50,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: FrameConfigEntry) -> boo
         hass,
         host=entry.data[CONF_HOST],
         token=entry.data[CONF_TOKEN],
-        smartthings_entity=entry.data[CONF_SMARTTHINGS_ENTITY],
+        smartthings_entity=entry.data.get(CONF_SMARTTHINGS_ENTITY),
+        ip_token=entry.data.get(CONF_IP_TOKEN),
         mac=entry.data.get(CONF_MAC) or None,
         on_token=save_token,
         on_auth_failed=lambda: entry.async_start_reauth(hass),
@@ -77,11 +79,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: FrameConfigEntry) -> boo
         # Refresh now instead of waiting for the next poll.
         hass.async_create_task(coordinator.async_request_refresh())
 
-    entry.async_on_unload(
-        async_track_state_change_event(
-            hass, [entry.data[CONF_SMARTTHINGS_ENTITY]], _smartthings_changed
+    if entry.data.get(CONF_SMARTTHINGS_ENTITY):
+        entry.async_on_unload(
+            async_track_state_change_event(
+                hass, [entry.data[CONF_SMARTTHINGS_ENTITY]], _smartthings_changed
+            )
         )
-    )
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True

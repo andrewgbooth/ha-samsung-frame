@@ -9,19 +9,16 @@ from typing import Any
 import voluptuous as vol
 
 from homeassistant.config_entries import (
-    ConfigEntryState,
     ConfigFlow,
     ConfigFlowResult,
     OptionsFlowWithReload,
 )
 from homeassistant.core import callback
-from homeassistant.helpers import device_registry as dr
-from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import selector
 
 from homeassistant.helpers.service_info.ssdp import SsdpServiceInfo
 
-from .backend import async_pair
+from .backend import async_pair, async_pair_ip
 from .const import (
     CONF_ART_NAME,
     CONF_ENABLE_TV,
@@ -29,16 +26,15 @@ from .const import (
     CONF_HDMI2_NAME,
     CONF_HDMI3_NAME,
     CONF_HOST,
+    CONF_IP_TOKEN,
     CONF_MAC,
     CONF_NAME,
-    CONF_SMARTTHINGS_ENTITY,
     CONF_TOKEN,
     CONF_TV_NAME,
     DEFAULT_NAMES,
     DOMAIN,
     names_are_valid,
 )
-from .matching import StCandidate, pick_smartthings_entity
 from .discovery import FoundTv, async_probe, async_scan, host_from_location
 
 _LOGGER = logging.getLogger(__name__)
@@ -61,30 +57,6 @@ def _inputs_schema(defaults: dict[str, Any]) -> vol.Schema:
 MANUAL = "manual"
 
 
-def smartthings_candidates(hass) -> list[StCandidate]:
-    """SmartThings media_players with the device details used for matching."""
-    ent_reg = er.async_get(hass)
-    dev_reg = dr.async_get(hass)
-    out: list[StCandidate] = []
-    for ent in ent_reg.entities.values():
-        if (
-            ent.platform != "smartthings"
-            or ent.domain != "media_player"
-            or ent.disabled_by
-        ):
-            continue
-        dev = dev_reg.async_get(ent.device_id) if ent.device_id else None
-        out.append(
-            StCandidate(
-                entity_id=ent.entity_id,
-                macs=frozenset(v for k, v in (dev.connections if dev else ()) if k == "mac"),
-                model=dev.model if dev else None,
-                name=(dev.name_by_user or dev.name) if dev else ent.original_name,
-            )
-        )
-    return out
-
-
 class SamsungFrameConfigFlow(ConfigFlow, domain=DOMAIN):
     VERSION = 1
 
@@ -98,9 +70,6 @@ class SamsungFrameConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        if (problem := self._smartthings_problem()) is not None:
-            _LOGGER.warning("Setup stopped: %s", problem)
-            return self.async_abort(reason=problem)
         if user_input is None:
             configured = {
                 e.data.get(CONF_HOST) for e in self._async_current_entries()
@@ -118,7 +87,7 @@ class SamsungFrameConfigFlow(ConfigFlow, domain=DOMAIN):
             tv = self._tv = self._found[user_input["device"]]
             self._data.update({CONF_HOST: tv.host, CONF_MAC: tv.mac or ""})
             self._data[CONF_NAME] = tv.name
-            return await self._async_match_smartthings()
+            return await self.async_step_pair()
         options = [
             selector.SelectOptionDict(value=h, label=t.label)
             for h, t in self._found.items()
@@ -153,7 +122,7 @@ class SamsungFrameConfigFlow(ConfigFlow, domain=DOMAIN):
                 {CONF_HOST: host, CONF_MAC: mac or (tv.mac if tv and tv.mac else "")}
             )
             self._data[CONF_NAME] = tv.name if tv else "Samsung Frame"
-            return await self._async_match_smartthings()
+            return await self.async_step_pair()
         return self.async_show_form(
             step_id="manual",
             data_schema=vol.Schema(
@@ -168,8 +137,6 @@ class SamsungFrameConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_ssdp(
         self, discovery_info: SsdpServiceInfo
     ) -> ConfigFlowResult:
-        if (problem := self._smartthings_problem()) is not None:
-            return self.async_abort(reason=problem)
         host = host_from_location(discovery_info.ssdp_location)
         tv = await async_probe(self.hass, host) if host else None
         if tv is None:
@@ -187,7 +154,7 @@ class SamsungFrameConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         if user_input is not None:
-            return await self._async_match_smartthings()
+            return await self.async_step_pair()
         return self.async_show_form(
             step_id="confirm",
             description_placeholders={"name": self._data[CONF_NAME],
@@ -195,33 +162,6 @@ class SamsungFrameConfigFlow(ConfigFlow, domain=DOMAIN):
         )
 
     # ----- the rest --------------------------------------------------
-
-    def _smartthings_problem(self) -> str | None:
-        """Abort reason if SmartThings is not set up well enough to continue."""
-        entries = [
-            e
-            for e in self.hass.config_entries.async_entries("smartthings")
-            if e.state is ConfigEntryState.LOADED
-        ]
-        if not entries:
-            return "smartthings_missing"
-        if not smartthings_candidates(self.hass):
-            return "smartthings_no_devices"
-        return None
-
-    async def _async_match_smartthings(self) -> ConfigFlowResult:
-        """Find the matching SmartThings entity automatically, or stop."""
-        tv = self._tv
-        entity = pick_smartthings_entity(
-            smartthings_candidates(self.hass),
-            self._data.get(CONF_MAC) or (tv.mac if tv else None),
-            tv.model if tv else None,
-            self._data.get(CONF_NAME),
-        )
-        if entity is None:
-            return self.async_abort(reason="smartthings_not_found")
-        self._data[CONF_SMARTTHINGS_ENTITY] = entity
-        return await self.async_step_pair()
 
     async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> ConfigFlowResult:
         return await self.async_step_reauth_confirm()
@@ -257,9 +197,48 @@ class SamsungFrameConfigFlow(ConfigFlow, domain=DOMAIN):
                 _LOGGER.debug("Pairing failed", exc_info=True)
                 errors["base"] = "cannot_connect"
             else:
-                return await self.async_step_inputs()
+                return await self.async_step_ip_control()
         return self.async_show_form(
             step_id="pair", data_schema=vol.Schema({}), errors=errors
+        )
+
+    async def async_step_ip_control(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Pair IP Control, which does power off and input selection locally."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            try:
+                self._data[CONF_IP_TOKEN] = await async_pair_ip(
+                    self.hass, self._data[CONF_HOST]
+                )
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("IP Control pairing failed", exc_info=True)
+                errors["base"] = "ip_control_failed"
+            else:
+                return await self.async_step_inputs()
+        return self.async_show_form(
+            step_id="ip_control", data_schema=vol.Schema({}), errors=errors
+        )
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Pair IP Control for an entry that was set up without it."""
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            try:
+                token = await async_pair_ip(self.hass, entry.data[CONF_HOST])
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("IP Control pairing failed", exc_info=True)
+                errors["base"] = "ip_control_failed"
+            else:
+                return self.async_update_reload_and_abort(
+                    entry, data_updates={CONF_IP_TOKEN: token}
+                )
+        return self.async_show_form(
+            step_id="reconfigure", data_schema=vol.Schema({}), errors=errors
         )
 
     async def async_step_inputs(

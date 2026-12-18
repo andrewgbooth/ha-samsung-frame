@@ -10,7 +10,7 @@
       },
       "pair": {
         "title": "Pair with the TV",
-        "description": "Turn the TV on, then select Submit and press Allow on the TV when prompted."
+        "description": "Turn the TV on (in normal viewing, not Art Mode), then select Submit and press Allow on the TV when prompted."
       },
       "inputs": {
         "title": "Inputs",
@@ -39,19 +39,26 @@
       "reauth_confirm": {
         "title": "Pair with the TV again",
         "description": "The TV no longer accepts Home Assistant's saved permission. Turn the TV on, select Submit, and press Allow on the TV."
+      },
+      "ip_control": {
+        "title": "Pair local control",
+        "description": "This lets Home Assistant power the TV fully off and choose HDMI inputs without the cloud. On the TV, turn on Settings > All Settings > Connection > Network > Expert Settings > IP Remote and Power On with Mobile (menu names vary by model). Keep the TV on in normal viewing, not Art Mode, then select Submit and press Allow on the TV."
+      },
+      "reconfigure": {
+        "title": "Pair local control",
+        "description": "Add local control (IP Control) to this TV, so it no longer needs SmartThings. On the TV, turn on IP Remote and Power On with Mobile under Settings > All Settings > Connection > Network > Expert Settings. Keep the TV on in normal viewing, not Art Mode, then select Submit and press Allow on the TV."
       }
     },
     "error": {
       "cannot_connect": "Could not pair with the TV. Is it on, and did you press Allow?",
-      "duplicate_names": "Input names must be unique and not empty."
+      "duplicate_names": "Input names must be unique and not empty.",
+      "ip_control_failed": "Could not pair local control. Is IP Remote turned on, the TV on and not in Art Mode, and did you press Allow?"
     },
     "abort": {
       "already_configured": "This TV is already configured.",
       "not_frame": "That device does not look like a Samsung Frame.",
-      "smartthings_not_found": "No matching SmartThings media player was found for this TV. Add the TV to the core SmartThings integration first, then try again.",
-      "smartthings_missing": "The SmartThings integration is not set up. Add it under Settings > Devices & services, sign in to your Samsung account, then add Samsung Frame again.",
-      "smartthings_no_devices": "SmartThings is set up but has no media player devices. Make sure your TV appears in SmartThings and in Home Assistant, then add Samsung Frame again.",
-      "reauth_successful": "Re-pairing was successful."
+      "reauth_successful": "Re-pairing was successful.",
+      "reconfigure_successful": "Local control is paired."
     }
   },
   "options": {

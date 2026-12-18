@@ -16,7 +16,7 @@ One Home Assistant `media_player` for your Samsung **The Frame** TV that gets th
 
 ## Features
 
-- **One entity** (device class `tv`) with power and an input picker, linked to your SmartThings TV device.
+- **One entity** (device class `tv`) with power and an input picker, plus volume and mute.
 - **Your own input names:** HDMI 1, 2 and 3 plus **Art Mode**, each renameable.
 - **Optional TV (tuner) input,** off by default.
 - **Correct power:** turn off is a full power off (never Art Mode); turn on resumes your last input, including Art Mode.
@@ -24,14 +24,15 @@ One Home Assistant `media_player` for your Samsung **The Frame** TV that gets th
 - **Instant Art Mode state,** pushed by the TV, with no polling.
 - **Stays in sync** with the physical remote.
 - **Works as a HomeKit TV accessory** (power and input picker).
-- **Automatic setup:** finds your Frame and the matching SmartThings device.
+- **Fully local:** no cloud account, no SmartThings and no Samsung API fees.
+- **Automatic setup:** finds your Frame on the network.
 - **All configured in the UI.** Rename inputs or toggle TV at any time without a restart.
 
 ## Requirements
 
 - Home Assistant 2026.10 or newer.
 - A Samsung The Frame (developed against a 2024 model, QE43LS03D) on the same network as Home Assistant.
-- The core **SmartThings** integration, signed in to your Samsung account, with your TV as a media player. Setup checks this and stops with instructions if it is missing.
+- On the TV, **IP Remote** and **Power On with Mobile** turned on (Settings > All Settings > Connection > Network > Expert Settings; menu names vary by model). These enable local power off, input selection and wake.
 
 ## Installation
 
@@ -49,9 +50,11 @@ Copy `custom_components/samsung_frame` into your Home Assistant `config/custom_c
 
 1. Go to **Settings > Devices & services > Add integration** and choose **Samsung Frame** (or accept the TV under **Discovered**).
 2. Pick your TV from the Frames found on your network, or choose **Enter manually** and type its IP address. A MAC address is optional but enables fast Wake-on-LAN.
-3. The matching SmartThings media player is chosen automatically. If there is no unique match, setup stops and tells you why.
-4. Turn the TV on and press **Allow** on it when asked (once).
+3. Turn the TV on (normal viewing, not Art Mode) and press **Allow** on it when asked.
+4. Pair local control: with IP Remote enabled, press **Allow** on the TV once more.
 5. Name your inputs and choose whether to enable the TV input.
+
+**Upgrading from a version that used SmartThings:** existing entries keep working through SmartThings until you add local control. Open the integration and choose **Reconfigure** to pair it, then you can remove the SmartThings integration.
 
 Change names or the TV toggle later with **Configure** on the integration.
 
@@ -64,20 +67,22 @@ Add the TV in the HomeKit Bridge in **accessory mode** so it appears as a TV in 
 | Task | Method |
 |---|---|
 | Art Mode state | Local, pushed by the TV over a persistent connection |
-| Wake from Art Mode, send keys | Local remote channel |
-| Know if the TV is on | Local status check, plus SmartThings |
-| Wake from fully off | Wake-on-LAN (if you gave a MAC), then the power key, then SmartThings |
-| Choose an HDMI input | SmartThings (your existing integration, no extra login) |
-| Fully power off | SmartThings |
+| Wake from Art Mode, volume keys | Local remote channel |
+| Know if the TV is on | Local status check |
+| Wake from fully off | IP Control power on, then Wake-on-LAN (if you gave a MAC), then the power key |
+| Choose an HDMI input | IP Control (leaves Art Mode first, because the TV ignores input changes there) |
+| Current input, volume, mute state | IP Control |
+| Fully power off | IP Control |
 
-To our knowledge this TV cannot select a specific HDMI input or fully power off locally, which is why SmartThings is still used for those two actions. The TV's power key only toggles between Art Mode and TV, so the integration never presses it blindly.
+The TV's power key only toggles between Art Mode and TV, so the integration never presses it blindly. The TV (tuner) input is not supported by IP Control in this version; it only works on entries that still have a SmartThings entity.
 
 ## Known limitations
 
 - Tested by the author on one TV (2024 Frame). Other models and firmware may behave differently; please open an issue.
 - Wake-on-LAN from fully off and the TV (tuner) input are lightly tested.
 - HDMI-CEC devices (such as an Apple TV) can pull the input back. A reverted switch is retried once, then reported as failed.
-- SmartThings can be slow to report a changed input. Your choice shows immediately and is confirmed after about 16 seconds.
+- Your choice shows immediately and is confirmed in the background after about 16 seconds.
+- Pairing local control needs the TV on and not in Art Mode, and the TV must be reachable from Home Assistant on the same subnet.
 
 ## Troubleshooting
 
