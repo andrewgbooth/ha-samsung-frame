@@ -22,6 +22,7 @@ from . import FrameConfigEntry
 from .const import CONF_HOST, CONF_MAC, CONF_SMARTTHINGS_ENTITY, DOMAIN
 
 _LAST_INPUT = "last_input"
+_LAST_HDMI_INPUT = "last_hdmi_input"
 
 
 async def async_setup_entry(
@@ -86,11 +87,18 @@ class FrameMediaPlayer(CoordinatorEntity, MediaPlayerEntity, RestoreEntity):
         await super().async_added_to_hass()
         self.async_on_remove(self._ctl.add_listener(self.async_write_ha_state))
         if (last := await self.async_get_last_state()) is not None:
-            self._ctl.restore_last_input(last.attributes.get(_LAST_INPUT))
+            self._ctl.restore_last_input(
+                last.attributes.get(_LAST_INPUT),
+                last.attributes.get(_LAST_HDMI_INPUT),
+            )
 
     @property
-    def state(self) -> MediaPlayerState:
-        return MediaPlayerState.ON if self._ctl.is_on else MediaPlayerState.OFF
+    def state(self) -> MediaPlayerState | None:
+        """None (unknown) until the TV has been read: never a guessed "off"."""
+        on = self._ctl.is_on
+        if on is None:
+            return None
+        return MediaPlayerState.ON if on else MediaPlayerState.OFF
 
     @property
     def source(self) -> Optional[str]:
@@ -112,6 +120,7 @@ class FrameMediaPlayer(CoordinatorEntity, MediaPlayerEntity, RestoreEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         return {
             _LAST_INPUT: self._ctl.last_input_name,
+            _LAST_HDMI_INPUT: self._ctl.last_hdmi_input_name,
             "source_unconfirmed": self._ctl.source_unconfirmed,
         }
 

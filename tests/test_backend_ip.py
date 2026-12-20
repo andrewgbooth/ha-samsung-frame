@@ -47,6 +47,13 @@ class FakeIp:
     async def power_on(self):
         self.calls.append(("on",))
 
+    power_value = True
+
+    async def power(self):
+        if isinstance(self.power_value, Exception):
+            raise self.power_value
+        return self.power_value
+
 
 class FakeStates:
     def get(self, _):
@@ -57,7 +64,7 @@ class FakeHass:
     states = FakeStates()
 
 
-def make(ip=None, st=None):
+def make(ip=None, st=None, local=True):
     b = object.__new__(HABackend)
     b._hass = FakeHass()
     b._ip = ip
@@ -72,7 +79,7 @@ def make(ip=None, st=None):
         st_calls.append((service, data))
 
     async def local_power():
-        return True
+        return local
 
     b._st_call = st_call
     b._local_power = local_power
@@ -163,4 +170,49 @@ def test_non_hdmi_input_needs_smartthings():
         b = make(FakeIp(), st="media_player.tv")
         await b.select_input("digital_tv")
         assert b.st_calls == [("select_source", {"source": "digital_tv"})]
+    run(go())
+
+
+def test_power_comes_from_ip_control_first():
+    async def go():
+        ip = FakeIp(states=IpStates(0.1, False, "HDMI2"))
+        ip.power_value = False  # standby, although the info endpoint says on
+        snap = await make(ip, local=True).snapshot()
+        assert snap.power is False and snap.source is None
+    run(go())
+
+
+def test_unreachable_tv_is_unknown_not_off():
+    async def go():
+        ip = FakeIp()
+        ip.power_value = IpControlError(0, "timeout")
+        snap = await make(ip, local=None).snapshot()
+        assert snap.power is None
+        snap = await make(None, local=None).snapshot()
+        assert snap.power is None
+    run(go())
+
+
+def test_info_endpoint_standby_is_off_without_ip_control():
+    async def go():
+        snap = await make(None, local=False).snapshot()
+        assert snap.power is False
+    run(go())
+
+
+def test_art_mode_read_from_ip_control_when_push_unknown():
+    async def go():
+        b = make(FakeIp(art=True, states=IpStates(0.1, False, "HDMI2")))
+        b._art = None
+        snap = await b.snapshot()
+        assert snap.power and snap.art is True
+    run(go())
+
+
+def test_set_art_uses_ip_control():
+    async def go():
+        ip = FakeIp(art=False)
+        assert await make(ip).set_art(True) is True
+        assert ip.calls == [("art", True)] and ip.art is True
+        assert await make(None).set_art(True) is False
     run(go())

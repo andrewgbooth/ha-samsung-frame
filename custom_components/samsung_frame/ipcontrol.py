@@ -110,6 +110,15 @@ class IpControl:
             await asyncio.sleep(1)  # just entered Art mode; try once more
             return parse_states(await self._call("getTVStates"))
 
+    async def power(self) -> Optional[bool]:
+        """True on (Art mode counts as on), False in standby, None if unclear.
+
+        Answers in standby too, so it is the one reliable local power reading.
+        """
+        result = await self._call("powerControl")
+        value = result.get("power")
+        return (value == "powerOn") if value in ("powerOn", "powerOff") else None
+
     async def power_on(self) -> None:
         await self._call("powerControl", {"power": "powerOn"})
 

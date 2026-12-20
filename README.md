@@ -58,6 +58,14 @@ Copy `custom_components/samsung_frame` into your Home Assistant `config/custom_c
 
 Change names or the TV toggle later with **Configure** on the integration.
 
+## Attributes
+
+- `source_unconfirmed`: `true` while a switch is being confirmed, while the TV is unreachable (the last known state is shown for up to 5 minutes, then off), or when the TV is on but its input could not be read (the last known input is shown).
+- `last_input`: the last input, including Art Mode; turn on resumes it.
+- `last_hdmi_input`: the last picture input, never Art Mode. Useful to wake the TV from Art Mode to a picture.
+
+After a Home Assistant restart the state is `unknown` until the TV has been read, never a guessed `off`.
+
 ## HomeKit
 
 Add the TV in the HomeKit Bridge in **accessory mode** so it appears as a TV in Apple Home. The input picker follows the names you set here. After renaming inputs or toggling TV you may need to reload the HomeKit accessory.
@@ -66,9 +74,10 @@ Add the TV in the HomeKit Bridge in **accessory mode** so it appears as a TV in 
 
 | Task | Method |
 |---|---|
-| Art Mode state | Local, pushed by the TV over a persistent connection |
-| Wake from Art Mode, volume keys | Local remote channel |
-| Know if the TV is on | Local status check |
+| Art Mode state | Local, pushed by the TV over a persistent connection; IP Control when that is not available |
+| Enter or leave Art Mode | IP Control (power key only if IP Control is not paired) |
+| Volume keys | Local remote channel |
+| Know if the TV is on | IP Control (answers in standby too), then the local status check |
 | Wake from fully off | IP Control power on, then Wake-on-LAN (if you gave a MAC), then the power key |
 | Choose an HDMI input | IP Control (leaves Art Mode first, because the TV ignores input changes there) |
 | Current input, volume, mute state | IP Control |
