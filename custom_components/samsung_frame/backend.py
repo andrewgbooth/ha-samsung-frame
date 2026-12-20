@@ -1,8 +1,9 @@
 """Real backend: local WebSocket + Samsung IP Control, SmartThings optional.
 
 Local, fast:   power state, Art mode (pushed by the TV), power key, Wake-on-LAN.
-IP Control (HTTPS, port 1516, paired once): full power off, HDMI input
-selection, current HDMI input, volume and mute state.
+IP Control (HTTPS, port 1516, paired once): power state (also in standby),
+full power off, Art mode on/off, HDMI input selection, current HDMI input,
+volume and mute state.
 
 The websocket API cannot pick a specific HDMI input or power fully off on this
 model (KEY_HDMI1-3 do nothing, KEY_POWER toggles Art mode). IP Control does
@@ -403,6 +404,32 @@ class HABackend:
 
     # ----- Backend protocol -------------------------------------------
 
+    async def _ip_power(self) -> Optional[bool]:
+        if self._ip is None:
+            return None
+        try:
+            return await self._ip.power()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("IP Control power read failed: %s", err)
+            return None
+
+    async def _read_power(self, st_on: bool, st_known_off: bool) -> Optional[bool]:
+        """True on, False off, None when nothing gave a reliable answer.
+
+        IP Control answers in standby as well, so it is trusted first. The
+        info endpoint only proves "on"; an unreachable TV is unknown, never
+        off, so a network blip or a slow start cannot look like a power off.
+        """
+        ip = await self._ip_power()
+        if ip is not None:
+            return ip
+        if st_on:
+            return True
+        local = await self._local_power()
+        if local is not None:
+            return local
+        return False if st_known_off else None
+
     async def snapshot(self, refresh: bool = False) -> Snapshot:
         if refresh:
             try:
@@ -411,8 +438,10 @@ class HABackend:
                 _LOGGER.debug("SmartThings refresh failed", exc_info=True)
         state = self._hass.states.get(self._st) if self._st else None
         st_on = state is not None and state.state == "on"
-        # Local PowerState lets us see "on" without waiting for the cloud.
-        power = st_on or bool(await self._local_power())
+        st_known_off = state is not None and state.state == "off"
+        power = await self._read_power(st_on, st_known_off)
+        if power is None:
+            return Snapshot(power=None, art=None, source=None)
         source = None
         volume: Optional[float] = None
         muted: Optional[bool] = None
@@ -434,9 +463,35 @@ class HABackend:
             art = self._art
             if art is None:
                 self._art_kick.set()  # (re)connect now that the TV is awake
+                art = await self._ip_art()
         return Snapshot(
             power=power, art=art, source=source, volume=volume, muted=muted
         )
+
+    async def _ip_art(self) -> Optional[bool]:
+        """Art mode from IP Control, while the pushed reading is unknown.
+
+        Only meaningful while the TV is on: in standby it still says "on".
+        """
+        if self._ip is None:
+            return None
+        try:
+            return await self._ip.art_mode()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("IP Control Art mode read failed: %s", err)
+            return None
+
+    async def set_art(self, on: bool) -> bool:
+        """Enter or leave Art mode with IP Control.
+
+        Returns False when IP Control is not paired, so the caller can fall
+        back to the power key; an error from the TV is raised.
+        """
+        if self._ip is None:
+            return False
+        await self._ip.set_art_mode(on)
+        self._ip_states_at = 0.0
+        return True
 
     async def power_on(self) -> None:
         """Wake locally first (WoL, then power key), SmartThings last.

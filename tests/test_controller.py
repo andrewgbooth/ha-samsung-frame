@@ -528,3 +528,165 @@ def test_volume_state_reported_only_while_on():
         await ctl2.async_refresh()
         assert ctl2.volume_level is None and ctl2.is_volume_muted is None
     run(go())
+
+
+# ----- 20 Dec 2026: honest state, last HDMI input, no flicker, direct Art ----
+
+
+class ArtTV(FakeTV):
+    """A TV whose backend can set Art mode directly (IP Control)."""
+
+    def __init__(self, clock, **kw):
+        super().__init__(clock, **kw)
+        self.art_calls = []
+
+    async def set_art(self, on):
+        self.art_calls.append(on)
+        if self.power:
+            self.art = on
+        return True
+
+
+class FlakyTV(FakeTV):
+    """Unreachable (power None) while `down` is set."""
+
+    down = False
+
+    async def snapshot(self, refresh=False):
+        if self.down:
+            return Snapshot(None, None, None)
+        return await super().snapshot(refresh)
+
+
+def make_tv(cls, tv_kwargs=None, **opts):
+    clock = Clock()
+    tv = cls(clock, **(tv_kwargs or {}))
+    ctl = FrameController(
+        tv, build_inputs({**NAMES, **opts}),
+        timings=Timings(), sleep=clock.sleep, monotonic=clock.monotonic,
+    )
+    ctl.clock = clock
+    return tv, ctl
+
+
+def test_state_is_unknown_before_the_first_read():
+    _, ctl = make(dict(power=True, source="hdmi2"))
+    assert ctl.is_on is None and ctl.source is None
+
+
+def test_unreachable_at_start_stays_unknown_not_off():
+    async def go():
+        tv, ctl = make_tv(FlakyTV, dict(power=True, source="hdmi2"))
+        tv.down = True
+        await ctl.async_refresh()
+        assert ctl.is_on is None  # never "off" by default
+        tv.down = False
+        await ctl.async_refresh()
+        assert ctl.is_on is True and ctl.source == "Kodi"
+        assert not ctl.source_unconfirmed
+    run(go())
+
+
+def test_unreachable_keeps_last_state_flagged_then_off_after_grace():
+    async def go():
+        tv, ctl = make_tv(FlakyTV, dict(power=True, source="hdmi2"))
+        await ctl.async_refresh()
+        tv.down = True
+        ctl.clock.now += 60
+        await ctl.async_refresh()
+        assert ctl.is_on is True and ctl.source == "Kodi"
+        assert ctl.source_unconfirmed
+        ctl.clock.now += Timings().unknown_grace
+        await ctl.async_refresh()
+        assert ctl.is_on is False and not ctl.source_unconfirmed
+        tv.down = False
+        await ctl.async_refresh()
+        assert ctl.is_on is True and ctl.source == "Kodi"
+    run(go())
+
+
+def test_input_unreadable_keeps_last_input_and_flags_it():
+    async def go():
+        tv, ctl = make(dict(power=True, source="hdmi2"))
+        await ctl.async_refresh()
+        tv.source = None  # e.g. an IP Control read failed
+        await ctl.async_refresh()
+        assert ctl.is_on and ctl.source == "Kodi" and ctl.source_unconfirmed
+    run(go())
+
+
+def test_last_hdmi_input_ignores_art_mode():
+    async def go():
+        tv, ctl = make(dict(power=True, source="hdmi3"))
+        await ctl.async_refresh()
+        assert ctl.last_hdmi_input_name == "Apple TV"
+        assert await ctl.async_select_source("Art Mode")
+        await ctl.async_wait_idle()
+        assert ctl.last_input_name == "Art Mode"
+        assert ctl.last_hdmi_input_name == "Apple TV"
+        tv.art, tv.source = False, "hdmi1"  # physical remote
+        await ctl.async_refresh()
+        assert ctl.last_hdmi_input_name == "CCTV"
+    run(go())
+
+
+def test_last_hdmi_input_restored_from_attributes():
+    _, ctl = make()
+    ctl.restore_last_input("Art Mode", "Kodi")
+    assert ctl.last_input_name == "Art Mode" and ctl.last_hdmi_input_name == "Kodi"
+    _, ctl = make()
+    ctl.restore_last_input("Apple TV")  # older state without the new attribute
+    assert ctl.last_hdmi_input_name == "Apple TV"
+
+
+def test_no_off_flash_when_a_command_finishes():
+    """The entity must never see the pre-command 'off' snapshot."""
+    async def go():
+        tv, ctl = make(dict(power=False, boot_art=True))
+        await ctl.async_refresh()
+        assert ctl.is_on is False
+        seen = []
+        ctl.add_listener(lambda: seen.append(ctl.is_on))
+        real = tv.snapshot
+
+        async def spying(refresh=False):
+            seen.append(ctl.is_on)  # what a state write would show right now
+            return await real(refresh)
+
+        tv.snapshot = spying
+        assert await ctl.async_select_source("Art Mode")
+        await ctl.async_wait_idle()
+        assert False not in seen and ctl.is_on and ctl.source == "Art Mode"
+    run(go())
+
+
+def test_art_uses_direct_command_not_power_key():
+    async def go():
+        tv, ctl = make_tv(ArtTV, dict(power=True, art=False, source="hdmi2"))
+        assert await ctl.async_select_source("Art Mode")
+        assert tv.art and tv.art_calls == [True] and tv.keys == []
+    run(go())
+
+
+def test_input_from_art_leaves_art_directly():
+    async def go():
+        tv, ctl = make_tv(ArtTV, dict(power=True, art=True, source="hdmi2"))
+        assert await ctl.async_select_source("CCTV")
+        await ctl.async_wait_idle()
+        assert not tv.art and tv.source == "hdmi1"
+        assert tv.art_calls == [False] and tv.keys == []
+        assert ctl.last_hdmi_input_name == "CCTV"
+    run(go())
+
+
+def test_direct_art_failure_falls_back_to_power_key():
+    async def go():
+        tv, ctl = make_tv(ArtTV, dict(power=True, art=False, source="hdmi2"))
+
+        async def broken(on):
+            raise RuntimeError("TV said no")
+
+        tv.set_art = broken
+        assert await ctl.async_select_source("Art Mode")
+        assert tv.art and tv.keys == ["KEY_POWER"]
+    run(go())

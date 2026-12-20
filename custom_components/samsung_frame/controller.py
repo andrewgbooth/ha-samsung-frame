@@ -9,6 +9,9 @@ Hard-won rules from testing on a real Frame:
   press it when the Art mode state is known and a toggle is what we want.
 * select_input is silently ignored in Art mode, so wake first.
 * The cloud `source` echo is optimistic. Only trust it after the poll window.
+* An unreachable TV is unknown, not off. Reporting "off" on a blip (or before
+  the first read after a restart) lets "turn on when off" automations act on
+  a TV that is actually on.
 """
 
 from __future__ import annotations
@@ -44,13 +47,14 @@ class TvInput:
 class Snapshot:
     """What the TV is doing right now.
 
+    power is None when no reliable reading was available (TV unreachable).
     art is None when Art mode could not be determined.
     source is the raw backend source id (lower case) or None.
-    volume (0..1) and muted come from the cloud entity, so they lag the TV by
-    ~15 s; None when unknown.
+    volume (0..1) and muted come from IP Control (or the legacy cloud entity);
+    None when unknown.
     """
 
-    power: bool
+    power: Optional[bool]
     art: Optional[bool]
     source: Optional[str]
     volume: Optional[float] = None
@@ -67,6 +71,9 @@ class Backend(Protocol):
     async def send_key(self, key: str) -> None: ...
 
     async def select_input(self, key: str) -> None: ...
+
+    # Optional: async def set_art(self, on: bool) -> bool
+    # Enter/leave Art mode directly; False means "not supported, use the key".
 
 
 @dataclass(frozen=True)
@@ -88,6 +95,10 @@ class Timings:
     verify_delay: float = 16.0     # the cloud source echo is optimistic; wait it out
     attempts: int = 2
     operation_timeout: float = 120.0
+    # How long an unreachable TV keeps its last known state (flagged as
+    # unconfirmed) before it is reported off. Before the first reading the
+    # state is unknown for up to this long.
+    unknown_grace: float = 300.0
 
 
 class FrameController:
@@ -111,7 +122,12 @@ class FrameController:
         self._snap = Snapshot(False, False, None)
         self._source: Optional[str] = None
         self._last: Optional[TvInput] = None
+        self._last_hdmi: Optional[TvInput] = None
         self._optimistic: Optional[str] = None
+        self._has_state = False  # a real reading (or grace expiry) happened
+        self._unknown_since: Optional[float] = None
+        self._stale = False  # showing the last known state, TV unreachable
+        self._guessed = False  # on, but the current input could not be read
         self._listeners: list[Callable[[], None]] = []
 
     def add_listener(self, callback: Callable[[], None]) -> Callable[[], None]:
@@ -130,12 +146,18 @@ class FrameController:
         return [i.name for i in self._inputs]
 
     @property
-    def is_on(self) -> bool:
-        return self._snap.power or self._optimistic is not None
+    def is_on(self) -> Optional[bool]:
+        """None until the TV has been read once (never guess "off")."""
+        if self._optimistic is not None:
+            return True
+        if not self._has_state:
+            return None
+        return bool(self._snap.power)
 
     @property
     def source(self) -> Optional[str]:
-        """The verified source, or the requested one while switching."""
+        """The verified source, the requested one while switching, or the
+        last known one (flagged unconfirmed) when it cannot be read."""
         return self._optimistic or self._source
 
     @property
@@ -148,7 +170,7 @@ class FrameController:
 
     @property
     def source_unconfirmed(self) -> bool:
-        return self._optimistic is not None
+        return self._optimistic is not None or self._stale or self._guessed
 
     @property
     def transitioning(self) -> bool:
@@ -163,9 +185,22 @@ class FrameController:
     def last_input_name(self) -> Optional[str]:
         return self._last.name if self._last else None
 
-    def restore_last_input(self, name: Optional[str]) -> None:
+    @property
+    def last_hdmi_input_name(self) -> Optional[str]:
+        """The last picture input (never Art mode), for waking to a picture."""
+        return self._last_hdmi.name if self._last_hdmi else None
+
+    def restore_last_input(
+        self, name: Optional[str], hdmi_name: Optional[str] = None
+    ) -> None:
         if name in self._by_name and self._last is None:
             self._last = self._by_name[name]
+        if self._last_hdmi is None:
+            for candidate in (hdmi_name, name):
+                found = self._by_name.get(candidate) if candidate else None
+                if found is not None and found.kind != KIND_ART:
+                    self._last_hdmi = found
+                    break
 
     async def async_refresh(self) -> None:
         """Poll the TV. Skipped mid-transition so we never report echoes."""
@@ -174,11 +209,47 @@ class FrameController:
         await self._apply(await self._backend.snapshot())
 
     async def _apply(self, snap: Snapshot) -> None:
+        if snap.power is None:
+            self._apply_unknown()
+            return
+        self._unknown_since = None
+        self._stale = False
+        self._has_state = True
         self._snap = snap
         current = self._input_for(snap)
-        self._source = current.name if current else None
         if current is not None:
-            self._last = current
+            self._source = current.name
+            self._guessed = False
+            self._remember(current)
+        elif snap.power:
+            # On, but the input could not be read (a failed read, or Art mode
+            # unknown): keep the last known input rather than dropping it,
+            # and say it is unconfirmed.
+            self._source = self._last.name if self._last else None
+            self._guessed = True
+        else:
+            self._source = None
+            self._guessed = False
+
+    def _apply_unknown(self) -> None:
+        now = self._monotonic()
+        if self._unknown_since is None:
+            self._unknown_since = now
+        if now - self._unknown_since < self._t.unknown_grace:
+            self._stale = self._has_state  # keep the last known state, flagged
+            return
+        if not self._has_state or self._snap.power:
+            _LOGGER.debug("TV unreachable for %.0f s; reporting off", now - self._unknown_since)
+        self._has_state = True
+        self._stale = False
+        self._guessed = False
+        self._snap = Snapshot(False, False, None)
+        self._source = None
+
+    def _remember(self, current: TvInput) -> None:
+        self._last = current
+        if current.kind != KIND_ART:
+            self._last_hdmi = current
 
     def _input_for(self, snap: Snapshot) -> Optional[TvInput]:
         if not snap.power:
@@ -248,15 +319,20 @@ class FrameController:
             _resolve(fg, ok)
             if ok and target.kind != KIND_ART:
                 ok = await self._verify(target)
-                if not ok:
+                if ok:
+                    self._last_hdmi = target
+                else:
                     self._last = previous
         except asyncio.CancelledError:
             _resolve(fg, False)
             raise
         if not ok:
             _LOGGER.warning("Could not reach %s; reporting actual state", target.name)
-        self._optimistic = None
+        # Read the real state before dropping the optimistic one: anything that
+        # writes the entity state in between would otherwise show the
+        # pre-command snapshot (e.g. "off") for a moment.
         await self._resync()
+        self._optimistic = None
         self._notify()
 
     async def _run_off(self, fg: asyncio.Future) -> None:
@@ -265,7 +341,7 @@ class FrameController:
             try:
                 await self._backend.power_off()
                 snap = await asyncio.wait_for(
-                    self._wait(lambda s: not s.power, self._t.power_timeout),
+                    self._wait(lambda s: s.power is False, self._t.power_timeout),
                     self._t.operation_timeout,
                 )
                 ok = snap is not None
@@ -304,7 +380,7 @@ class FrameController:
             return False
         snap = await self._backend.snapshot()
         if not snap.power or snap.art:
-            _LOGGER.debug("Ignoring %s: TV is off or in Art mode", key)
+            _LOGGER.debug("Ignoring %s: TV is off, unknown or in Art mode", key)
             return False
         try:
             await self._backend.send_key(key)
@@ -358,7 +434,30 @@ class FrameController:
             return await self._to_art(snap)
         return await self._to_input(target, snap)
 
+    async def _set_art(self, on: bool) -> bool:
+        """Set Art mode directly if the backend can. False: use the key."""
+        setter = getattr(self._backend, "set_art", None)
+        if setter is None:
+            return False
+        try:
+            if not await setter(on):
+                return False
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("Direct Art mode %s failed; using the power key", on, exc_info=True)
+            return False
+        reached = await self._wait(lambda s: s.art is on, self._t.art_timeout)
+        if reached is None:
+            _LOGGER.debug("Art mode did not become %s after direct command", on)
+            return False
+        await self._sleep(self._t.art_settle if on else self._t.wake_settle)
+        return True
+
     async def _to_art(self, snap: Snapshot) -> bool:
+        if snap.art is True:
+            return True
+        if await self._set_art(True):
+            return True
+        snap = await self._backend.snapshot(refresh=True)
         if snap.art is None:
             _LOGGER.warning("Art mode state unknown; not pressing power blindly")
             return False
@@ -374,6 +473,10 @@ class FrameController:
         return bool(snap.art)
 
     async def _wake_from_art(self) -> bool:
+        if await self._set_art(False):
+            return True
+        if (await self._backend.snapshot(refresh=True)).art is False:
+            return True
         for attempt in range(self._t.attempts):
             await self._backend.send_key(KEY_POWER)
             woke = await self._wait(lambda s: s.art is False, self._t.art_timeout)
@@ -412,6 +515,8 @@ class FrameController:
         for attempt in range(self._t.attempts):
             await self._sleep(self._t.verify_delay)
             snap = await self._backend.snapshot(refresh=True)
+            if snap.power is None:
+                return True  # unreachable: inconclusive, do not undo the switch
             if snap.art or not snap.power:
                 return False
             if snap.source == target.key or snap.source is None:

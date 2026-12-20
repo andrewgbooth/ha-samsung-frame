@@ -21,7 +21,7 @@ from .const import (
     CONF_TOKEN,
     build_inputs,
 )
-from .controller import FrameController
+from .controller import FrameController, Timings
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -57,7 +57,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: FrameConfigEntry) -> boo
         on_auth_failed=lambda: entry.async_start_reauth(hass),
         on_change=lambda: [cb() for cb in changed],
     )
-    controller = FrameController(backend, build_inputs(entry.options))
+    # IP Control reads the input straight from the TV, so a switch can be
+    # confirmed in seconds; the cloud echo needed ~16 s to be trustworthy.
+    timings = Timings(verify_delay=4.0) if entry.data.get(CONF_IP_TOKEN) else Timings()
+    controller = FrameController(backend, build_inputs(entry.options), timings)
 
     coordinator: DataUpdateCoordinator[None] = DataUpdateCoordinator(
         hass,
